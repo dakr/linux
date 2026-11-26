@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0
 
+#![expect(
+    clippy::multiple_bound_locations,
+    reason = "pin_data generates additional outlives bounds for the borrowed MM field"
+)]
+
 use core::ops::Range;
 
 use kernel::{
@@ -382,7 +387,11 @@ impl<'a> GspSubtree<'a> {
 
 /// Structure holding the resources required to operate the GPU.
 #[pin_data]
-pub(crate) struct Gpu<'gpu> {
+pub(crate) struct Gpu<'gpu>
+where
+    // Hide the borrowed memory manager's resource lifetime so `Gpu` remains covariant.
+    exists<'gpu_mm>: 'gpu,
+{
     pub(crate) spec: Spec,
     /// GSP event interrupt registration, and the enable of its subtree.
     ///
@@ -392,15 +401,17 @@ pub(crate) struct Gpu<'gpu> {
     #[pin]
     #[uses('tree)]
     _gsp_subtree: GspSubtree<'gsp_resources>,
+    /// BAR1 user interface for CPU access to GPU virtual memory.
+    #[pin]
+    #[uses('mm: invariant)]
+    bar_user: BarUser<'mm>,
     /// GPU memory manager owning memory management resources.
     ///
     /// Must be kept declared *before* `gsp_resources`, so that its components are dropped while
     /// the GSP is still operational.
     #[pin]
-    mm: GpuMm<'gpu>,
-    /// BAR1 user interface for CPU access to GPU virtual memory.
-    #[pin]
-    bar_user: BarUser<'gpu>,
+    #[uses('gpu_mm: invariant)]
+    mm: GpuMm<'gpu_mm>,
     /// GSP and its resources.
     #[pin]
     gsp_resources: GspResources<'gpu>,
@@ -616,20 +627,22 @@ impl<'gpu> Gpu<'gpu> {
 
     /// Runs self-tests on the constructed [`Gpu`], logging failures without failing probe.
     #[cfg(CONFIG_NOVA_CORE_SELFTESTS)]
-    pub(crate) fn run_selftests(&self, pdev: &pci::Device<device::Bound>) {
-        let dev = pdev.as_ref();
-        let info = &self.gsp_resources.boot_result.static_info;
+    pub(crate) fn run_selftests(self: Pin<&Self>, pdev: &pci::Device<device::Bound>) {
+        self.with_project_ref(|this| {
+            let dev = pdev.as_ref();
+            let info = &this.gsp_resources.boot_result.static_info;
 
-        if let Err(err) = crate::mm::selftest::run(
-            dev,
-            &self.mm,
-            &info.usable_fb_regions,
-            &self.bar_user,
-            info.bar1_pde_base,
-            self.spec.chipset,
-        ) {
-            dev_err!(dev, "self-tests failed: {:?}\n", err);
-        }
+            if let Err(err) = crate::mm::selftest::run(
+                dev,
+                this.mm.get_ref(),
+                &info.usable_fb_regions,
+                &this.bar_user,
+                info.bar1_pde_base,
+                this.spec.chipset,
+            ) {
+                dev_err!(dev, "self-tests failed: {:?}\n", err);
+            }
+        });
     }
 }
 

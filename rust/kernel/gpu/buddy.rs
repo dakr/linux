@@ -28,11 +28,14 @@
 //! };
 //!
 //! // Create a 1GB buddy allocator with 4KB minimum chunk size.
-//! let buddy = GpuBuddy::new(GpuBuddyParams {
-//!     base_offset: 0,
-//!     size: SZ_1G as u64,
-//!     chunk_size: Alignment::SZ_4K,
-//! })?;
+//! let buddy = KBox::pin_init(
+//!     GpuBuddy::new(GpuBuddyParams {
+//!         base_offset: 0,
+//!         size: SZ_1G as u64,
+//!         chunk_size: Alignment::SZ_4K,
+//!     }),
+//!     GFP_KERNEL,
+//! )?;
 //!
 //! assert_eq!(buddy.size(), SZ_1G as u64);
 //! assert_eq!(buddy.chunk_size(), Alignment::SZ_4K);
@@ -71,11 +74,14 @@
 //! #     ptr::Alignment,
 //! #     sizes::*, //
 //! # };
-//! # let buddy = GpuBuddy::new(GpuBuddyParams {
-//! #     base_offset: 0,
-//! #     size: SZ_1G as u64,
-//! #     chunk_size: Alignment::SZ_4K,
-//! # })?;
+//! # let buddy = KBox::pin_init(
+//! #     GpuBuddy::new(GpuBuddyParams {
+//! #         base_offset: 0,
+//! #         size: SZ_1G as u64,
+//! #         chunk_size: Alignment::SZ_4K,
+//! #     }),
+//! #     GFP_KERNEL,
+//! # )?;
 //! # let initial_free = buddy.avail();
 //! let topdown = KBox::pin_init(
 //!     buddy.alloc_blocks(
@@ -111,11 +117,14 @@
 //! #     ptr::Alignment,
 //! #     sizes::*, //
 //! # };
-//! # let buddy = GpuBuddy::new(GpuBuddyParams {
-//! #     base_offset: 0,
-//! #     size: SZ_1G as u64,
-//! #     chunk_size: Alignment::SZ_4K,
-//! # })?;
+//! # let buddy = KBox::pin_init(
+//! #     GpuBuddy::new(GpuBuddyParams {
+//! #         base_offset: 0,
+//! #         size: SZ_1G as u64,
+//! #         chunk_size: Alignment::SZ_4K,
+//! #     }),
+//! #     GFP_KERNEL,
+//! # )?;
 //! # let initial_free = buddy.avail();
 //! // Create fragmentation by allocating 4MB blocks at [0,4M) and [8M,12M).
 //! let frag1 = KBox::pin_init(
@@ -175,11 +184,14 @@
 //! #     sizes::*, //
 //! # };
 //! // Create a small 16MB buddy allocator with fragmented memory.
-//! let small = GpuBuddy::new(GpuBuddyParams {
-//!     base_offset: 0,
-//!     size: SZ_16M as u64,
-//!     chunk_size: Alignment::SZ_4K,
-//! })?;
+//! let small = KBox::pin_init(
+//!     GpuBuddy::new(GpuBuddyParams {
+//!         base_offset: 0,
+//!         size: SZ_16M as u64,
+//!         chunk_size: Alignment::SZ_4K,
+//!     }),
+//!     GFP_KERNEL,
+//! )?;
 //!
 //! let _hole1 = KBox::pin_init(
 //!     small.alloc_blocks(
@@ -227,7 +239,6 @@ use crate::{
     ptr::Alignment,
     sync::{
         lock::mutex::MutexGuard,
-        Arc,
         Mutex, //
     },
     types::Opaque, //
@@ -302,7 +313,11 @@ pub struct GpuBuddyParams {
     pub chunk_size: Alignment,
 }
 
-/// Inner structure holding the actual buddy allocator.
+/// GPU buddy allocator instance.
+///
+/// Allocated blocks borrow this allocator.
+///
+/// Refer to the module-level documentation for usage examples.
 ///
 /// # Synchronization
 ///
@@ -315,16 +330,19 @@ pub struct GpuBuddyParams {
 ///
 /// The `inner` field contains an initialized buddy allocator wrapped in [`Opaque`].
 #[pin_data(PinnedDrop)]
-struct GpuBuddyInner {
+pub struct GpuBuddy {
     #[pin]
     inner: Mutex<Opaque<bindings::gpu_buddy>>,
     /// Cached creation parameters (do not change after init).
     params: GpuBuddyParams,
 }
 
-impl GpuBuddyInner {
+impl GpuBuddy {
     /// Create a pin-initializer for the buddy allocator.
-    fn new(params: GpuBuddyParams) -> impl PinInit<Self, Error> {
+    ///
+    /// The allocator manages a contiguous address space of the given size, with the
+    /// specified minimum allocation unit (chunk_size must be at least 4KB).
+    pub fn new(params: GpuBuddyParams) -> impl PinInit<Self, Error> {
         let size = params.size;
         let chunk_size = params.chunk_size;
 
@@ -353,9 +371,20 @@ impl GpuBuddyInner {
 }
 
 #[pinned_drop]
-impl PinnedDrop for GpuBuddyInner {
+impl PinnedDrop for GpuBuddy {
     fn drop(self: Pin<&mut Self>) {
         let guard = self.lock();
+        let raw = guard.as_raw();
+
+        // In case allocations have been leaked, e.g. with `mem::forget()`,
+        // leak the C allocator's resources as well: `gpu_buddy_fini()` requires
+        // all blocks to have been returned.
+        // SAFETY: Per the type invariant, `raw` points to an initialized
+        // allocator. `guard` provides exclusive access.
+        if unsafe { (*raw).avail != (*raw).size } {
+            crate::pr_warn!("GPU buddy allocator dropped with outstanding allocations\n");
+            return;
+        }
 
         // SAFETY: Per the type invariant, `inner` contains an initialized
         // allocator. `guard` provides exclusive access.
@@ -363,12 +392,12 @@ impl PinnedDrop for GpuBuddyInner {
     }
 }
 
-// SAFETY: `GpuBuddyInner` can be sent between threads.
-unsafe impl Send for GpuBuddyInner {}
+// SAFETY: `GpuBuddy` can be sent between threads.
+unsafe impl Send for GpuBuddy {}
 
-// SAFETY: `GpuBuddyInner` is `Sync` because `GpuBuddyInner::lock`
+// SAFETY: `GpuBuddy` is `Sync` because `GpuBuddy::lock`
 // serializes all access to the C allocator, preventing data races.
-unsafe impl Sync for GpuBuddyInner {}
+unsafe impl Sync for GpuBuddy {}
 
 /// Guard that proves the lock is held, enabling access to the allocator.
 ///
@@ -384,41 +413,25 @@ impl GpuBuddyGuard<'_> {
     }
 }
 
-/// GPU buddy allocator instance.
-///
-/// This structure wraps the C `gpu_buddy` allocator using reference counting.
-/// The allocator is automatically cleaned up when all references are dropped.
-///
-/// Refer to the module-level documentation for usage examples.
-pub struct GpuBuddy(Arc<GpuBuddyInner>);
-
 impl GpuBuddy {
-    /// Create a new buddy allocator.
-    ///
-    /// The allocator manages a contiguous address space of the given size, with the
-    /// specified minimum allocation unit (chunk_size must be at least 4KB).
-    pub fn new(params: GpuBuddyParams) -> Result<Self> {
-        Arc::pin_init(GpuBuddyInner::new(params), GFP_KERNEL).map(Self)
-    }
-
     /// Get the base offset for allocations.
     pub fn base_offset(&self) -> u64 {
-        self.0.params.base_offset
+        self.params.base_offset
     }
 
     /// Get the chunk size (minimum allocation unit).
     pub fn chunk_size(&self) -> Alignment {
-        self.0.params.chunk_size
+        self.params.chunk_size
     }
 
     /// Get the total managed size.
     pub fn size(&self) -> u64 {
-        self.0.params.size
+        self.params.size
     }
 
     /// Get the available (free) memory in bytes.
     pub fn avail(&self) -> u64 {
-        let guard = self.0.lock();
+        let guard = self.lock();
 
         // SAFETY: Per the type invariant, `inner` contains an initialized allocator.
         // `guard` provides exclusive access.
@@ -434,15 +447,14 @@ impl GpuBuddy {
         size: u64,
         min_block_size: Alignment,
         flags: impl Into<GpuBuddyAllocFlags>,
-    ) -> impl PinInit<AllocatedBlocks, Error> {
-        let buddy_arc = Arc::clone(&self.0);
+    ) -> impl PinInit<AllocatedBlocks<'_>, Error> {
         let (start, end) = mode.range();
         let mode_flags = mode.as_flags();
         let modifier_flags = flags.into();
 
         // Create pin-initializer that initializes list and allocates blocks.
         try_pin_init!(AllocatedBlocks {
-            buddy: buddy_arc,
+            buddy: self,
             list <- CListHead::new(),
             _: {
                 // Reject zero-sized or inverted ranges.
@@ -483,13 +495,13 @@ impl GpuBuddy {
 ///
 /// - `list` is an initialized, valid list head containing allocated blocks.
 #[pin_data(PinnedDrop)]
-pub struct AllocatedBlocks {
+pub struct AllocatedBlocks<'a> {
     #[pin]
     list: CListHead,
-    buddy: Arc<GpuBuddyInner>,
+    buddy: &'a GpuBuddy,
 }
 
-impl AllocatedBlocks {
+impl AllocatedBlocks<'_> {
     /// Check if the block list is empty.
     pub fn is_empty(&self) -> bool {
         // An empty list head points to itself.
@@ -522,7 +534,7 @@ impl AllocatedBlocks {
 }
 
 #[pinned_drop]
-impl PinnedDrop for AllocatedBlocks {
+impl PinnedDrop for AllocatedBlocks<'_> {
     fn drop(self: Pin<&mut Self>) {
         let guard = self.buddy.lock();
 
@@ -582,7 +594,7 @@ unsafe impl Sync for Block {}
 /// Returned by [`AllocatedBlocks::iter()`].
 pub struct AllocatedBlock<'a> {
     this: &'a Block,
-    blocks: &'a AllocatedBlocks,
+    blocks: &'a AllocatedBlocks<'a>,
 }
 
 impl AllocatedBlock<'_> {

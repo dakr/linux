@@ -124,7 +124,7 @@ impl Drop for MustUnmapGuard {
 ///
 /// Each [`Vmm`] instance manages a single address space identified by its Page
 /// Directory Base (`PDB`) address. Used for Channel, BAR1 and BAR2 mappings.
-pub(crate) struct Vmm {
+pub(crate) struct Vmm<'gpu> {
     /// Page Directory Base address for this address space.
     #[expect(dead_code)]
     pdb_addr: VramAddress,
@@ -133,7 +133,7 @@ pub(crate) struct Vmm {
     /// Page table mapper for prepare/execute operations.
     pt_map: PtMap,
     /// Page table allocations required for mappings.
-    page_table_allocs: KVec<Pin<KBox<AllocatedBlocks>>>,
+    page_table_allocs: KVec<Pin<KBox<AllocatedBlocks<'gpu>>>>,
     /// Maple tree allocator for virtual address range tracking.
     virt_alloc: Pin<KBox<MapleTreeAlloc<()>>>,
     /// Total number of pages in the virtual address space.
@@ -142,10 +142,10 @@ pub(crate) struct Vmm {
     ///
     /// Populated during prepare phase and drained in execute phase. Shared by all
     /// pending maps, preventing races on the same PDE slot.
-    pt_pages: RBTree<VramAddress, super::pagetable::map::PreparedPtPage>,
+    pt_pages: RBTree<VramAddress, super::pagetable::map::PreparedPtPage<'gpu>>,
 }
 
-impl Vmm {
+impl<'gpu> Vmm<'gpu> {
     /// Create a new [`Vmm`] for the given Page Directory Base address.
     ///
     /// The [`Vmm`] will manage a virtual address space of `va_size` bytes.
@@ -220,7 +220,7 @@ impl Vmm {
     /// to call outside the fence signalling critical path.
     pub(crate) fn prepare_map(
         &mut self,
-        mm: &GpuMm<'_>,
+        mm: &'gpu GpuMm<'_>,
         num_pages: usize,
         va_range: Option<Range<u64>>,
     ) -> Result<PreparedMapping> {
@@ -297,7 +297,7 @@ impl Vmm {
     /// [`Vmm::execute_map()`] will be called separately.
     pub(crate) fn map_pages(
         &mut self,
-        mm: &GpuMm<'_>,
+        mm: &'gpu GpuMm<'_>,
         pfns: &[Pfn],
         va_range: Option<Range<u64>>,
         writable: bool,

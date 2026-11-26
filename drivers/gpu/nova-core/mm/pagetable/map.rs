@@ -57,9 +57,9 @@ use crate::{
 ///
 /// Created during the mapping prepare phase and consumed during the execute phase.
 /// Stored in an [`RBTree`] keyed by the PDE slot address (`install_addr`).
-pub(in crate::mm) struct PreparedPtPage {
+pub(in crate::mm) struct PreparedPtPage<'gpu> {
     /// The allocated and zeroed page table page.
-    pub(in crate::mm) alloc: Pin<KBox<AllocatedBlocks>>,
+    pub(in crate::mm) alloc: Pin<KBox<AllocatedBlocks<'gpu>>>,
     /// Page table level -- needed to determine if this PT page is for a dual PDE.
     pub(in crate::mm) level: PageTableLevel,
 }
@@ -82,7 +82,10 @@ impl<M: MmuConfig> PtMapInner<M> {
     }
 
     /// Allocate and zero a physical page table page.
-    fn alloc_and_zero_page(mm: &GpuMm<'_>, level: PageTableLevel) -> Result<PreparedPtPage> {
+    fn alloc_and_zero_page<'gpu>(
+        mm: &'gpu GpuMm<'_>,
+        level: PageTableLevel,
+    ) -> Result<PreparedPtPage<'gpu>> {
         let blocks = KBox::pin_init(
             mm.buddy().alloc_blocks(
                 GpuBuddyAllocMode::Simple,
@@ -113,11 +116,11 @@ impl<M: MmuConfig> PtMapInner<M> {
     /// Ensure all intermediate page table pages exist for a single VFN.
     ///
     /// The PRAMIN lock is released before each allocation.
-    fn ensure_single_pte_path(
+    fn ensure_single_pte_path<'gpu>(
         &self,
-        mm: &GpuMm<'_>,
+        mm: &'gpu GpuMm<'_>,
         vfn: Vfn,
-        pt_pages: &mut RBTree<VramAddress, PreparedPtPage>,
+        pt_pages: &mut RBTree<VramAddress, PreparedPtPage<'gpu>>,
     ) -> Result {
         let max_iter = 2 * M::PDE_LEVELS.len();
 
@@ -166,13 +169,13 @@ impl<M: MmuConfig> PtMapInner<M> {
     ///
     /// Reserves capacity in `page_table_allocs`, then walks the hierarchy
     /// per-VFN to prepare pages for all missing PDEs.
-    pub(super) fn prepare_map(
+    pub(super) fn prepare_map<'gpu>(
         &self,
-        mm: &GpuMm<'_>,
+        mm: &'gpu GpuMm<'_>,
         vfn_start: Vfn,
         num_pages: usize,
-        page_table_allocs: &mut KVec<Pin<KBox<AllocatedBlocks>>>,
-        pt_pages: &mut RBTree<VramAddress, PreparedPtPage>,
+        page_table_allocs: &mut KVec<Pin<KBox<AllocatedBlocks<'gpu>>>>,
+        pt_pages: &mut RBTree<VramAddress, PreparedPtPage<'gpu>>,
     ) -> Result {
         // Pre-reserve so install_mappings() can use push_within_capacity (no alloc
         // in fence signalling critical path).
@@ -191,11 +194,11 @@ impl<M: MmuConfig> PtMapInner<M> {
     /// Install prepared PDEs and write PTEs, then flush TLB.
     ///
     /// Drains `pt_pages` and moves allocations into `page_table_allocs`.
-    pub(super) fn install_mappings(
+    pub(super) fn install_mappings<'gpu>(
         &self,
         mm: &GpuMm<'_>,
-        pt_pages: &mut RBTree<VramAddress, PreparedPtPage>,
-        page_table_allocs: &mut KVec<Pin<KBox<AllocatedBlocks>>>,
+        pt_pages: &mut RBTree<VramAddress, PreparedPtPage<'gpu>>,
+        page_table_allocs: &mut KVec<Pin<KBox<AllocatedBlocks<'gpu>>>>,
         vfn_start: Vfn,
         pfns: &[Pfn],
         writable: bool,
@@ -306,13 +309,13 @@ impl PtMap {
     }
 
     /// Prepare page table resources for a mapping.
-    pub(in crate::mm) fn prepare_map(
+    pub(in crate::mm) fn prepare_map<'gpu>(
         &self,
-        mm: &GpuMm<'_>,
+        mm: &'gpu GpuMm<'_>,
         vfn_start: Vfn,
         num_pages: usize,
-        page_table_allocs: &mut KVec<Pin<KBox<AllocatedBlocks>>>,
-        pt_pages: &mut RBTree<VramAddress, PreparedPtPage>,
+        page_table_allocs: &mut KVec<Pin<KBox<AllocatedBlocks<'gpu>>>>,
+        pt_pages: &mut RBTree<VramAddress, PreparedPtPage<'gpu>>,
     ) -> Result {
         pt_map_dispatch!(
             self,
@@ -321,11 +324,11 @@ impl PtMap {
     }
 
     /// Install prepared PDEs and write PTEs, then flush TLB.
-    pub(in crate::mm) fn install_mappings(
+    pub(in crate::mm) fn install_mappings<'gpu>(
         &self,
         mm: &GpuMm<'_>,
-        pt_pages: &mut RBTree<VramAddress, PreparedPtPage>,
-        page_table_allocs: &mut KVec<Pin<KBox<AllocatedBlocks>>>,
+        pt_pages: &mut RBTree<VramAddress, PreparedPtPage<'gpu>>,
+        page_table_allocs: &mut KVec<Pin<KBox<AllocatedBlocks<'gpu>>>>,
         vfn_start: Vfn,
         pfns: &[Pfn],
         writable: bool,

@@ -134,7 +134,7 @@ impl pci::Driver for NovaCoreDriver {
 
             gpu <- Gpu::new(pdev, bar, bar1).pin_chain(|_gpu| {
                 #[cfg(CONFIG_NOVA_CORE_SELFTESTS)]
-                _gpu.run_selftests(pdev);
+                _gpu.as_ref().run_selftests(pdev);
                 Ok(())
             }),
 

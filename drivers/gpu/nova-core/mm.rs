@@ -82,6 +82,7 @@ where
     // Hide the mutex's invariant resource lifetime so `GpuMm` remains covariant.
     exists<'res>: 'gpu,
 {
+    #[pin]
     buddy: GpuBuddy,
     #[pin]
     #[uses('res: invariant)]
@@ -103,7 +104,7 @@ impl<'gpu> GpuMm<'gpu> {
         let vram_region = VramAddress::ZERO..total_fb_end;
 
         try_pin_init!(Self {
-            buddy: GpuBuddy::new(buddy_params)?,
+            buddy <- GpuBuddy::new(buddy_params),
             pramin <- new_mutex!(pramin::Pramin::new(bar, chipset, vram_region)?, "pramin"),
             tlb <- Tlb::new(bar),
         })
@@ -317,11 +318,11 @@ pub(crate) mod selftest {
     use super::*;
 
     /// Run MM subsystem self-tests during probe.
-    pub(crate) fn run(
+    pub(crate) fn run<'gpu>(
         dev: &device::Device<device::Bound>,
-        mm: &GpuMm<'_>,
+        mm: &'gpu GpuMm<'_>,
         usable_fb_regions: &[Range<u64>],
-        bar_user: &bar_user::BarUser<'_>,
+        bar_user: &bar_user::BarUser<'gpu>,
         bar1_pdb: u64,
         chipset: Chipset,
     ) -> Result {
