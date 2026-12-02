@@ -21,10 +21,17 @@ use crate::{
         channel::ChannelIdPool,
         Chipset, //
     },
-    gsp::commands::FifoEngineList, //
+    gsp::{
+        cmdq::Cmdq,
+        commands::{
+            FifoEngineList,
+            GspStaticInfo, //
+        },
+    },
     mm::{
+        bar_user::BarUser,
         GpuMm, //
-    },   //
+    }, //
 };
 
 mod commands;
@@ -109,27 +116,26 @@ impl VgpuState {
 use self::instance::VgpuInstances;
 
 /// Runtime resources for an enabled vGPU boot.
+///
+/// The GPU resource borrow is separate from the allocator borrow retained by BAR1 page tables.
 #[pin_data]
-pub(crate) struct VgpuManager<'gpu>
-where
-    // Hide the invariant resource lifetime of the instance registry so `VgpuManager` remains
-    // covariant.
-    exists<'res>: 'gpu,
-{
+pub(crate) struct VgpuManager<'gpu, 'mm> {
     #[pin]
-    #[uses('res: invariant)]
-    inner: VgpuManagerInner<'res>,
+    inner: VgpuManagerInner<'gpu, 'mm>,
 }
 
 /// Inner state of [`VgpuManager`].
 ///
 /// The instances kept in the registry borrow the GPU resources below, which makes this type
-/// invariant over `'gpu`.
+/// invariant over both `'gpu` and `'mm`.
 #[pin_data]
-struct VgpuManagerInner<'gpu> {
+struct VgpuManagerInner<'gpu, 'mm> {
     #[pin]
-    instances: Mutex<VgpuInstances<'gpu>>,
-    mm: &'gpu GpuMm<'gpu>,
+    instances: Mutex<VgpuInstances<'gpu, 'mm>>,
+    dev: &'gpu device::Device<device::Bound>,
+    cmdq: &'gpu Cmdq<'gpu>,
+    bar_user: &'gpu BarUser<'mm>,
+    mm: &'mm GpuMm<'mm>,
     chid_pool: &'gpu ChannelIdPool,
     /// VMMU segment size in bytes, or zero if GSP-RM omitted it.
     vmmu_segment_size: u64,
@@ -137,19 +143,25 @@ struct VgpuManagerInner<'gpu> {
     fifo_engine_list: FifoEngineList,
 }
 
-impl<'gpu> VgpuManager<'gpu> {
+impl<'gpu, 'mm> VgpuManager<'gpu, 'mm> {
     /// Retains runtime parameters from a completed vGPU-enabled GSP boot.
     pub(crate) fn new(
-        mm: &'gpu GpuMm<'gpu>,
+        dev: &'gpu device::Device<device::Bound>,
+        cmdq: &'gpu Cmdq<'gpu>,
+        bar_user: &'gpu BarUser<'mm>,
+        mm: &'mm GpuMm<'mm>,
         chid_pool: &'gpu ChannelIdPool,
-        fifo_engine_list: &FifoEngineList,
-        vmmu_segment_size: u64,
+        info: &GspStaticInfo,
         total_channels: u32,
-    ) -> impl PinInit<Self> + use<'gpu> {
-        let fifo_engine_list = *fifo_engine_list;
+    ) -> impl PinInit<Self> + use<'gpu, 'mm> {
+        let fifo_engine_list = info.fifo_engine_list();
+        let vmmu_segment_size = info.vmmu_segment_size;
         pin_init!(Self {
             inner <- pin_init!(VgpuManagerInner {
                 instances <- new_mutex!(VgpuInstances::new(), "nova-core::vgpu-instances"),
+                dev,
+                cmdq,
+                bar_user,
                 mm,
                 chid_pool,
                 vmmu_segment_size,
