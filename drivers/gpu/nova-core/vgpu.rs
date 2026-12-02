@@ -13,6 +13,7 @@ use kernel::{
 };
 
 use crate::{
+    driver::Bar0,
     fsp::{
         Fsp,
         VgpuMode, //
@@ -37,6 +38,7 @@ use crate::{
 mod commands;
 mod fw;
 mod gsp_plugin_comm;
+mod gsp_plugin_rpc;
 mod hal;
 mod instance;
 mod vram;
@@ -133,6 +135,7 @@ struct VgpuManagerInner<'gpu, 'mm> {
     #[pin]
     instances: Mutex<VgpuInstances<'gpu, 'mm>>,
     dev: &'gpu device::Device<device::Bound>,
+    bar: Bar0<'gpu>,
     cmdq: &'gpu Cmdq<'gpu>,
     bar_user: &'gpu BarUser<'mm>,
     mm: &'mm GpuMm<'mm>,
@@ -145,8 +148,10 @@ struct VgpuManagerInner<'gpu, 'mm> {
 
 impl<'gpu, 'mm> VgpuManager<'gpu, 'mm> {
     /// Retains runtime parameters from a completed vGPU-enabled GSP boot.
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn new(
         dev: &'gpu device::Device<device::Bound>,
+        bar: Bar0<'gpu>,
         cmdq: &'gpu Cmdq<'gpu>,
         bar_user: &'gpu BarUser<'mm>,
         mm: &'mm GpuMm<'mm>,
@@ -160,6 +165,7 @@ impl<'gpu, 'mm> VgpuManager<'gpu, 'mm> {
             inner <- pin_init!(VgpuManagerInner {
                 instances <- new_mutex!(VgpuInstances::new(), "nova-core::vgpu-instances"),
                 dev,
+                bar,
                 cmdq,
                 bar_user,
                 mm,
