@@ -5,7 +5,10 @@
     reason = "pin_data generates additional outlives bounds for the borrowed MM field"
 )]
 
-use core::ops::Range;
+use core::{
+    num::NonZero,
+    ops::Range, //
+};
 
 use kernel::{
     device,
@@ -467,6 +470,25 @@ impl PinnedDrop for GspResources<'_> {
 }
 
 impl<'gpu> Gpu<'gpu> {
+    pub(crate) fn cmdq(&self) -> &Cmdq<'gpu> {
+        &self.gsp_resources.gsp.cmdq
+    }
+
+    /// Accesses the vGPU manager without exposing its invariant resource lifetimes.
+    pub(crate) fn with_vgpu_manager<R>(
+        &self,
+        f: impl FnOnce(Option<&VgpuManager<'_, '_>>) -> R,
+    ) -> R {
+        self.with_vgpu(|vgpu| f(vgpu.as_ref().map(|vgpu| vgpu.as_ref().get_ref())))
+    }
+
+    pub(crate) fn vgpu_total_vfs(&self) -> Option<NonZero<u16>> {
+        match self.gsp_resources.vgpu_state {
+            VgpuState::Disabled => None,
+            VgpuState::Enabled { total_vfs } => Some(total_vfs),
+        }
+    }
+
     pub(crate) fn new<'a>(
         pdev: &'gpu pci::Device<device::Core<'a>>,
         bar: Bar0<'gpu>,
