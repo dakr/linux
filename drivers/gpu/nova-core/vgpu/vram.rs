@@ -94,7 +94,6 @@ pub(super) struct VgpuVramSlotPool<'gpu> {
     fb_region_size: u64,
 }
 
-#[expect(dead_code)]
 impl<'gpu> VgpuVramSlotPool<'gpu> {
     /// Reserve the VRAM for all possible slots of `layout`, and returns a [`VgpuVramSlotPool`] that
     /// can provide these slots.
