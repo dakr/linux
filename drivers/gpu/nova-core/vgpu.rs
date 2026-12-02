@@ -128,7 +128,7 @@ pub(crate) struct VgpuManager<'gpu, 'mm> {
 ///
 /// The instances kept in the registry borrow the GPU resources below, which makes this type
 /// invariant over both `'gpu` and `'mm`.
-#[pin_data]
+#[pin_data(PinnedDrop)]
 struct VgpuManagerInner<'gpu, 'mm> {
     #[pin]
     instances: Mutex<VgpuInstances<'gpu, 'mm>>,
@@ -169,5 +169,12 @@ impl<'gpu, 'mm> VgpuManager<'gpu, 'mm> {
                 fifo_engine_list,
             }),
         })
+    }
+}
+
+#[pinned_drop]
+impl PinnedDrop for VgpuManagerInner<'_, '_> {
+    fn drop(self: Pin<&mut Self>) {
+        self.instances.lock().release_all(&self);
     }
 }
