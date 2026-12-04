@@ -237,7 +237,7 @@ pub(super) fn send_cleanup(dev: &device::Device, cmdq: &Cmdq<'_>, gfid: Gfid) ->
 /// Negotiate the host protocol with a bootloaded GSP plugin.
 pub(super) fn negotiate_plugin_version(
     dev: &device::Device,
-    rpc: &mut PluginRpc<'_, '_, '_>,
+    rpc: &mut PluginRpc<'_, '_>,
 ) -> Result {
     rpc.rpc_call(dev, RpcMessage::VersionNegotiation, &[])
 }
@@ -245,7 +245,7 @@ pub(super) fn negotiate_plugin_version(
 /// Send an instance's encoded configuration to the GSP plugin.
 pub(super) fn send_plugin_config(
     dev: &device::Device,
-    rpc: &mut PluginRpc<'_, '_, '_>,
+    rpc: &mut PluginRpc<'_, '_>,
     config: &[u64],
 ) -> Result {
     rpc.rpc_call_nvkv(dev, RpcMessage::SetupConfigParamsAndInit, config)
@@ -254,7 +254,7 @@ pub(super) fn send_plugin_config(
 /// Update the bus-mastering state reported to the GSP plugin.
 pub(super) fn set_plugin_bme(
     dev: &device::Device,
-    rpc: &mut PluginRpc<'_, '_, '_>,
+    rpc: &mut PluginRpc<'_, '_>,
     enable: bool,
 ) -> Result {
     let bme = encode_plugin_set_bme(enable)?;
@@ -264,7 +264,7 @@ pub(super) fn set_plugin_bme(
 /// Reset an active GSP plugin.
 pub(super) fn reset_plugin(
     dev: &device::Device<device::Bound>,
-    rpc: &mut PluginRpc<'_, '_, '_>,
+    rpc: &mut PluginRpc<'_, '_>,
 ) -> Result {
     rpc.rpc_call(dev, RpcMessage::Reset, &[])
 }

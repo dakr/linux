@@ -120,7 +120,7 @@ nvkv_encode! {
 ///
 /// Region addresses are physical VRAM addresses, including the log fields whose wire
 /// names contain `offset`. The control-buffer offset is relative to the plugin heap.
-pub(crate) struct BootloadInfo<'a, 'pool> {
+pub(crate) struct BootloadInfo<'a> {
     pub(crate) dbdf: Dbdf,
     pub(crate) gfid: u32,
     pub(crate) vgpu_type: u32,
@@ -128,16 +128,16 @@ pub(crate) struct BootloadInfo<'a, 'pool> {
     pub(crate) num_channels: u32,
     pub(crate) num_plugin_channels: u32,
     pub(crate) channel_mapping: KVVec<ChannelMapEntry>,
-    pub(crate) guest_fb: &'a VramRegion<'pool>,
-    pub(crate) plugin_heap: &'a VramRegion<'pool>,
+    pub(crate) guest_fb: &'a VramRegion<'a>,
+    pub(crate) plugin_heap: &'a VramRegion<'a>,
     pub(crate) ctrl_buffer_offset: u64,
-    pub(crate) init_log: &'a VramRegion<'pool>,
-    pub(crate) vgpu_log: &'a VramRegion<'pool>,
-    pub(crate) kernel_log: &'a VramRegion<'pool>,
+    pub(crate) init_log: &'a VramRegion<'a>,
+    pub(crate) vgpu_log: &'a VramRegion<'a>,
+    pub(crate) kernel_log: &'a VramRegion<'a>,
 }
 
 /// Encodes a `VGPU_BOOTLOAD` request using the typed NVKV schema.
-pub(crate) fn encode_vgpu_bootload(info: BootloadInfo<'_, '_>) -> Result<KVVec<u64>> {
+pub(crate) fn encode_vgpu_bootload(info: BootloadInfo<'_>) -> Result<KVVec<u64>> {
     let request = VgpuBootloadRequest {
         dbdf: info.dbdf.into(),
         gfid: info.gfid.into(),

@@ -39,43 +39,55 @@ use kernel::device;
 
 /// BAR1 user interface for virtual memory mappings.
 ///
-/// Owns the [`Vmm`] for the BAR1 address space.
+/// Owns the [`Vmm`] for the BAR1 address space and borrows its memory manager.
 #[pin_data]
-pub(crate) struct BarUser<'a> {
+pub(crate) struct BarUser<'a>
+where
+    // Keep the allocator lifetime invariant inside the VMM while exposing a covariant borrow.
+    exists<'alloc>: 'a,
+{
     #[pin]
-    vmm: Mutex<Vmm<'a>>,
+    #[uses('alloc: invariant)]
+    inner: BarUserInner<'alloc>,
     bar1: Bar1<'a>,
+}
+
+/// Keeps the BAR1 page tables and their allocator borrow under the same hidden lifetime.
+#[pin_data]
+struct BarUserInner<'mm> {
+    #[pin]
+    vmm: Mutex<Vmm<'mm>>,
+    mm: &'mm GpuMm<'mm>,
 }
 
 impl<'a> BarUser<'a> {
     /// Create a pin-initializer for [`BarUser`].
-    pub(crate) fn new(
+    pub(crate) fn new<'mm: 'a>(
+        mm: &'mm GpuMm<'mm>,
         pdb_addr: VramAddress,
         chipset: Chipset,
         va_size: u64,
         bar1: Bar1<'a>,
-    ) -> impl PinInit<Self, Error> + 'a {
+    ) -> impl PinInit<Self, Error> + 'a + use<'a, 'mm> {
         try_pin_init!(Self {
-            vmm <- new_mutex!(
-                Vmm::new(pdb_addr, chipset.mmu_version(), va_size)?,
-                "bar_user_vmm",
-            ),
+            inner <- try_pin_init!(BarUserInner {
+                vmm <- new_mutex!(
+                    Vmm::new(pdb_addr, chipset.mmu_version(), va_size)?,
+                    "bar_user_vmm",
+                ),
+                mm,
+            }),
             bar1,
         })
     }
 
     /// Map physical pages to a contiguous BAR1 virtual range.
-    pub(crate) fn map(
-        &self,
-        mm: &'a GpuMm<'_>,
-        pfns: &[Pfn],
-        writable: bool,
-    ) -> Result<BarUserAccess<'_, 'a>> {
+    pub(crate) fn map(&self, pfns: &[Pfn], writable: bool) -> Result<BarUserAccess<'_>> {
         if pfns.is_empty() {
             return Err(EINVAL);
         }
-        let mut vmm = self.vmm.lock();
-        let mapped = vmm.map_pages(mm, pfns, None, writable)?;
+        let mapped =
+            self.with_inner(|inner| inner.vmm.lock().map_pages(inner.mm, pfns, None, writable))?;
 
         Ok(BarUserAccess {
             bar_user: self,
@@ -87,25 +99,25 @@ impl<'a> BarUser<'a> {
 /// Access object for a mapped BAR1 region.
 ///
 /// Borrows the [`BarUser`] managing the mapping for the lifetime of the access object.
-pub(crate) struct BarUserAccess<'a, 'gpu> {
-    bar_user: &'a BarUser<'gpu>,
+pub(crate) struct BarUserAccess<'a> {
+    bar_user: &'a BarUser<'a>,
     /// Cleared only after PTE invalidation and its TLB flush succeed.
     mapped: Option<MappedRange>,
 }
 
 #[expect(dead_code)]
-impl BarUserAccess<'_, '_> {
+impl BarUserAccess<'_> {
     /// Tear down the BAR1 mapping.
-    pub(crate) fn release(mut self, mm: &GpuMm<'_>) -> Result {
-        self.unmap(mm)
+    pub(crate) fn release(mut self) -> Result {
+        self.unmap()
     }
 
-    fn unmap(&mut self, mm: &GpuMm<'_>) -> Result {
+    fn unmap(&mut self) -> Result {
         let Some(mapped) = self.mapped.as_ref() else {
             return Ok(());
         };
-        let mut vmm = self.bar_user.vmm.lock();
-        vmm.unmap_pages(mm, mapped)?;
+        self.bar_user
+            .with_inner(|inner| inner.vmm.lock().unmap_pages(inner.mm, mapped))?;
         self.mapped = None;
         Ok(())
     }
@@ -161,7 +173,7 @@ impl BarUserAccess<'_, '_> {
     }
 }
 
-impl Drop for BarUserAccess<'_, '_> {
+impl Drop for BarUserAccess<'_> {
     fn drop(&mut self) {
         if self.mapped.is_some() {
             kernel::pr_warn!(
@@ -175,20 +187,18 @@ impl Drop for BarUserAccess<'_, '_> {
 
 /// A BAR mapping that borrows its backing VRAM allocation.
 #[must_use]
-pub(crate) struct BarMapping<'pool, 'map, 'gpu> {
+pub(crate) struct BarMapping<'pool, 'map> {
     /// Mapping of `region`.
-    access: BarUserAccess<'map, 'gpu>,
-    mm: &'gpu GpuMm<'gpu>,
+    access: BarUserAccess<'map>,
     /// The VRAM region that is mapped.
     region: VramRegion<'pool>,
     unmap_error: Option<Error>,
 }
 
-impl<'pool, 'map, 'gpu> BarMapping<'pool, 'map, 'gpu> {
+impl<'pool, 'map> BarMapping<'pool, 'map> {
     /// Maps `region`, which must start and end on a page boundary.
     pub(crate) fn new(
-        bar_user: &'map BarUser<'gpu>,
-        mm: &'gpu GpuMm<'gpu>,
+        bar_user: &'map BarUser<'map>,
         region: VramRegion<'pool>,
         writable: bool,
     ) -> Result<Self> {
@@ -209,11 +219,10 @@ impl<'pool, 'map, 'gpu> BarMapping<'pool, 'map, 'gpu> {
             pfns.push(Pfn::from(VramAddress::from_raw(address)), GFP_KERNEL)?;
         }
 
-        let access = bar_user.map(mm, &pfns, writable)?;
+        let access = bar_user.map(&pfns, writable)?;
 
         Ok(Self {
             access,
-            mm,
             region,
             unmap_error: None,
         })
@@ -223,7 +232,7 @@ impl<'pool, 'map, 'gpu> BarMapping<'pool, 'map, 'gpu> {
         &self.region
     }
 
-    fn access(&self) -> Result<&BarUserAccess<'map, 'gpu>> {
+    fn access(&self) -> Result<&BarUserAccess<'map>> {
         if self.access.mapped.is_none() {
             return Err(ENODEV);
         }
@@ -249,7 +258,7 @@ impl<'pool, 'map, 'gpu> BarMapping<'pool, 'map, 'gpu> {
         if let Some(error) = self.unmap_error {
             return Err(error);
         }
-        let result = self.access.unmap(self.mm);
+        let result = self.access.unmap();
         if let Err(error) = result {
             self.unmap_error = Some(error);
         }
@@ -257,7 +266,7 @@ impl<'pool, 'map, 'gpu> BarMapping<'pool, 'map, 'gpu> {
     }
 }
 
-impl Drop for BarMapping<'_, '_, '_> {
+impl Drop for BarMapping<'_, '_> {
     /// Drop unmaps the region and may sleep. Call [`Self::unmap`] to observe errors;
     /// on failure the owner must retain this object until device teardown.
     fn drop(&mut self) {
@@ -276,10 +285,9 @@ impl Drop for BarMapping<'_, '_, '_> {
 /// address space. Uses the `GpuMm`'s buddy allocator to allocate page tables
 /// and test pages as needed.
 #[cfg(CONFIG_NOVA_CORE_SELFTESTS)]
-pub(crate) fn run_self_test<'gpu>(
+pub(crate) fn run_self_test(
     dev: &device::Device<device::Bound>,
-    mm: &'gpu GpuMm<'_>,
-    bar_user: &BarUser<'gpu>,
+    bar_user: &BarUser<'_>,
     bar1_pdb: u64,
     chipset: Chipset,
 ) -> Result {
@@ -303,234 +311,237 @@ pub(crate) fn run_self_test<'gpu>(
     const PATTERN_PRAMIN: u32 = 0xDEAD_BEEF;
     const PATTERN_BAR1: u32 = 0xCAFE_BABE;
 
-    let bar1 = bar_user.bar1;
-    dev_info!(dev, "MM: Starting self-test...\n");
+    bar_user.with_inner(|inner| {
+        let mm = inner.mm;
+        let bar1 = bar_user.bar1;
+        dev_info!(dev, "MM: Starting self-test...\n");
 
-    let pdb_addr = VramAddress::from_raw(bar1_pdb);
+        let pdb_addr = VramAddress::from_raw(bar1_pdb);
 
-    // Check if initial page tables are in VRAM.
-    if mm
-        .with_pramin_locked(|pramin| {
-            crate::mm::pagetable::check_pdb_valid(pramin, pdb_addr, chipset)
-        })
-        .is_err()
-    {
-        dev_info!(dev, "MM: Self-test SKIPPED - no valid VRAM page tables\n");
-        return Ok(());
-    }
-
-    // Set up a test page from the buddy allocator.
-    let test_page_blocks = KBox::pin_init(
-        mm.buddy().alloc_blocks(
-            GpuBuddyAllocMode::Simple,
-            SZ_4K.into_safe_cast(),
-            Alignment::SZ_4K,
-            GpuBuddyAllocFlags::default(),
-        ),
-        GFP_KERNEL,
-    )?;
-    let test_vram_offset = test_page_blocks.iter().next().ok_or(ENOMEM)?.offset();
-    let test_vram = VramAddress::from_raw(test_vram_offset);
-    let test_pfn = Pfn::from(test_vram);
-
-    // Page tables installed in the live BAR1 PDB must keep their owner until GPU teardown.
-    let mut vmm = bar_user.vmm.lock();
-
-    // Create a test mapping.
-    let mapped = vmm.map_pages(mm, &[test_pfn], None, true)?;
-    let test_vfn = mapped.vfn_start;
-
-    // Pre-compute test addresses for the PRAMIN to BAR1 read test.
-    let vfn_offset: usize = test_vfn.raw().into_safe_cast();
-    let bar1_base_offset = vfn_offset.checked_mul(PAGE_SIZE).ok_or(EOVERFLOW)?;
-    let bar1_read_offset: usize = bar1_base_offset + 0x100;
-    let vram_read_addr = test_vram + 0x100;
-
-    // Test 1: Write via PRAMIN, read via BAR1.
-    mm.with_pramin_locked(|pramin| -> Result {
-        pramin
-            .window_at::<u32>(vram_read_addr)?
-            .view()
-            .write_val(PATTERN_PRAMIN);
-        Ok(())
-    })?;
-
-    // Read back via BAR1 aperture.
-    let bar1_value = bar1.try_read32(bar1_read_offset)?;
-
-    let test1_passed = if bar1_value == PATTERN_PRAMIN {
-        true
-    } else {
-        dev_err!(
-            dev,
-            "MM: Test 1 FAILED - Expected {:#010x}, got {:#010x}\n",
-            PATTERN_PRAMIN,
-            bar1_value
-        );
-        false
-    };
-
-    // Cleanup - invalidate PTE.
-    vmm.unmap_pages(mm, &mapped)?;
-
-    // Test 2: Two-phase prepare/execute API.
-    let prepared = vmm.prepare_map(mm, 1, None)?;
-    let mapped2 = vmm.execute_map(mm, prepared, &[test_pfn], true)?;
-    // An old token must not invalidate a new mapping that reused its address.
-    let repeated_unmap = vmm.unmap_pages(mm, &mapped);
-    let readback = vmm.read_mapping(mm, mapped2.vfn_start)?;
-    let test2_passed = if mapped2.vfn_start == test_vfn
-        && repeated_unmap == Err(EINVAL)
-        && readback == Some(test_pfn)
-    {
-        true
-    } else {
-        dev_err!(
-            dev,
-            "MM: Test 2 FAILED - Remapped page or stale-token rejection mismatch\n"
-        );
-        false
-    };
-    vmm.unmap_pages(mm, &mapped2)?;
-
-    // Test 3: Range-constrained allocation with a hole — exercises block.size()-driven
-    // BAR1 mapping. A 4K hole is punched at base+16K, then a single 32K allocation
-    // is requested within [base, base+36K). The buddy allocator must split around the
-    // hole, returning multiple blocks (expected: {16K, 4K, 8K, 4K} = 32K total).
-    // Each block is mapped into BAR1 and verified via PRAMIN read-back.
-    //
-    // Address layout (base = 0x10000):
-    //   [    16K    ] [HOLE 4K] [4K] [ 8K ] [4K]
-    //   0x10000       0x14000  0x15000 0x16000 0x18000 0x19000
-    let range_base: u64 = SZ_64K.into_safe_cast();
-    let sz_4k: u64 = SZ_4K.into_safe_cast();
-    let sz_16k: u64 = SZ_16K.into_safe_cast();
-    let sz_32k_4k: u64 = (SZ_32K + SZ_4K).into_safe_cast();
-
-    // Punch a 4K hole at base+16K so the subsequent 32K allocation must split.
-    let _hole = KBox::pin_init(
-        mm.buddy().alloc_blocks(
-            GpuBuddyAllocMode::Range(range_base + sz_16k..range_base + sz_16k + sz_4k),
-            SZ_4K.into_safe_cast(),
-            Alignment::SZ_4K,
-            GpuBuddyAllocFlags::default(),
-        ),
-        GFP_KERNEL,
-    )?;
-
-    // Allocate 32K within [base, base+36K). The hole forces the allocator to return
-    // split blocks whose sizes are determined by buddy alignment.
-    let blocks = KBox::pin_init(
-        mm.buddy().alloc_blocks(
-            GpuBuddyAllocMode::Range(range_base..range_base + sz_32k_4k),
-            SZ_32K.into_safe_cast(),
-            Alignment::SZ_4K,
-            GpuBuddyAllocFlags::default(),
-        ),
-        GFP_KERNEL,
-    )?;
-
-    let mut test3_passed = true;
-    let mut total_size = 0usize;
-
-    for block in blocks.iter() {
-        total_size += IntoSafeCast::<usize>::into_safe_cast(block.size());
-
-        // Map all pages of this block.
-        let page_size: u64 = PAGE_SIZE.into_safe_cast();
-        let num_pages: usize = (block.size() / page_size).into_safe_cast();
-
-        let mut pfns = KVec::new();
-        for j in 0..num_pages {
-            let j_u64: u64 = j.into_safe_cast();
-            pfns.push(
-                Pfn::from(VramAddress::from_raw(
-                    block.offset() + j_u64.checked_mul(page_size).ok_or(EOVERFLOW)?,
-                )),
-                GFP_KERNEL,
-            )?;
+        // Check if initial page tables are in VRAM.
+        if mm
+            .with_pramin_locked(|pramin| {
+                crate::mm::pagetable::check_pdb_valid(pramin, pdb_addr, chipset)
+            })
+            .is_err()
+        {
+            dev_info!(dev, "MM: Self-test SKIPPED - no valid VRAM page tables\n");
+            return Ok(());
         }
 
-        let mapped = vmm.map_pages(mm, &pfns, None, true)?;
-        let bar1_base_vfn: usize = mapped.vfn_start.raw().into_safe_cast();
-        let bar1_base = bar1_base_vfn.checked_mul(PAGE_SIZE).ok_or(EOVERFLOW)?;
+        // Set up a test page from the buddy allocator.
+        let test_page_blocks = KBox::pin_init(
+            mm.buddy().alloc_blocks(
+                GpuBuddyAllocMode::Simple,
+                SZ_4K.into_safe_cast(),
+                Alignment::SZ_4K,
+                GpuBuddyAllocFlags::default(),
+            ),
+            GFP_KERNEL,
+        )?;
+        let test_vram_offset = test_page_blocks.iter().next().ok_or(ENOMEM)?.offset();
+        let test_vram = VramAddress::from_raw(test_vram_offset);
+        let test_pfn = Pfn::from(test_vram);
 
-        for j in 0..num_pages {
-            let page_bar1_off = bar1_base + j * PAGE_SIZE;
-            let j_u64: u64 = j.into_safe_cast();
-            let page_phys = block.offset()
-                + j_u64
-                    .checked_mul(PAGE_SIZE.into_safe_cast())
-                    .ok_or(EOVERFLOW)?;
+        // Page tables installed in the live BAR1 PDB must keep their owner until GPU teardown.
+        let mut vmm = inner.vmm.lock();
 
-            bar1.try_write32(PATTERN_BAR1, page_bar1_off)?;
+        // Create a test mapping.
+        let mapped = vmm.map_pages(mm, &[test_pfn], None, true)?;
+        let test_vfn = mapped.vfn_start;
 
-            let pramin_val = mm.with_pramin_locked(|pramin| {
-                pramin
-                    .window_at::<u32>(VramAddress::from_raw(page_phys))
-                    .map(|window| window.view().read_val())
-            })?;
+        // Pre-compute test addresses for the PRAMIN to BAR1 read test.
+        let vfn_offset: usize = test_vfn.raw().into_safe_cast();
+        let bar1_base_offset = vfn_offset.checked_mul(PAGE_SIZE).ok_or(EOVERFLOW)?;
+        let bar1_read_offset: usize = bar1_base_offset + 0x100;
+        let vram_read_addr = test_vram + 0x100;
 
-            if pramin_val != PATTERN_BAR1 {
-                dev_err!(
-                    dev,
-                    "MM: Test 3 FAILED block offset {:#x} page {} (val={:#x})\n",
-                    block.offset(),
-                    j,
-                    pramin_val
-                );
-                test3_passed = false;
-            }
-        }
+        // Test 1: Write via PRAMIN, read via BAR1.
+        mm.with_pramin_locked(|pramin| -> Result {
+            pramin
+                .window_at::<u32>(vram_read_addr)?
+                .view()
+                .write_val(PATTERN_PRAMIN);
+            Ok(())
+        })?;
 
+        // Read back via BAR1 aperture.
+        let bar1_value = bar1.try_read32(bar1_read_offset)?;
+
+        let test1_passed = if bar1_value == PATTERN_PRAMIN {
+            true
+        } else {
+            dev_err!(
+                dev,
+                "MM: Test 1 FAILED - Expected {:#010x}, got {:#010x}\n",
+                PATTERN_PRAMIN,
+                bar1_value
+            );
+            false
+        };
+
+        // Cleanup - invalidate PTE.
         vmm.unmap_pages(mm, &mapped)?;
-    }
 
-    // Verify aggregate: all returned block sizes must sum to allocation size.
-    if total_size != SZ_32K {
-        dev_err!(
-            dev,
-            "MM: Test 3 FAILED - total size {} != expected {}\n",
-            total_size,
-            SZ_32K
-        );
-        test3_passed = false;
-    }
+        // Test 2: Two-phase prepare/execute API.
+        let prepared = vmm.prepare_map(mm, 1, None)?;
+        let mapped2 = vmm.execute_map(mm, prepared, &[test_pfn], true)?;
+        // An old token must not invalidate a new mapping that reused its address.
+        let repeated_unmap = vmm.unmap_pages(mm, &mapped);
+        let readback = vmm.read_mapping(mm, mapped2.vfn_start)?;
+        let test2_passed = if mapped2.vfn_start == test_vfn
+            && repeated_unmap == Err(EINVAL)
+            && readback == Some(test_pfn)
+        {
+            true
+        } else {
+            dev_err!(
+                dev,
+                "MM: Test 2 FAILED - Remapped page or stale-token rejection mismatch\n"
+            );
+            false
+        };
+        vmm.unmap_pages(mm, &mapped2)?;
 
-    // Release the lock before `BarUser::map()` acquires it again.
-    drop(vmm);
+        // Test 3: Range-constrained allocation with a hole — exercises block.size()-driven
+        // BAR1 mapping. A 4K hole is punched at base+16K, then a single 32K allocation
+        // is requested within [base, base+36K). The buddy allocator must split around the
+        // hole, returning multiple blocks (expected: {16K, 4K, 8K, 4K} = 32K total).
+        // Each block is mapped into BAR1 and verified via PRAMIN read-back.
+        //
+        // Address layout (base = 0x10000):
+        //   [    16K    ] [HOLE 4K] [4K] [ 8K ] [4K]
+        //   0x10000       0x14000  0x15000 0x16000 0x18000 0x19000
+        let range_base: u64 = SZ_64K.into_safe_cast();
+        let sz_4k: u64 = SZ_4K.into_safe_cast();
+        let sz_16k: u64 = SZ_16K.into_safe_cast();
+        let sz_32k_4k: u64 = (SZ_32K + SZ_4K).into_safe_cast();
 
-    // Test 4: Exercise `BarUser::map()` end-to-end.
-    let access = bar_user.map(mm, &[test_pfn], true)?;
+        // Punch a 4K hole at base+16K so the subsequent 32K allocation must split.
+        let _hole = KBox::pin_init(
+            mm.buddy().alloc_blocks(
+                GpuBuddyAllocMode::Range(range_base + sz_16k..range_base + sz_16k + sz_4k),
+                SZ_4K.into_safe_cast(),
+                Alignment::SZ_4K,
+                GpuBuddyAllocFlags::default(),
+            ),
+            GFP_KERNEL,
+        )?;
 
-    // Write pattern via PRAMIN, read via BarUserAccess.
-    mm.with_pramin_locked(|pramin| -> Result {
-        pramin
-            .window_at::<u32>(test_vram)?
-            .view()
-            .write_val(PATTERN_BAR1);
-        Ok(())
-    })?;
+        // Allocate 32K within [base, base+36K). The hole forces the allocator to return
+        // split blocks whose sizes are determined by buddy alignment.
+        let blocks = KBox::pin_init(
+            mm.buddy().alloc_blocks(
+                GpuBuddyAllocMode::Range(range_base..range_base + sz_32k_4k),
+                SZ_32K.into_safe_cast(),
+                Alignment::SZ_4K,
+                GpuBuddyAllocFlags::default(),
+            ),
+            GFP_KERNEL,
+        )?;
 
-    let readback = access.view::<u32>(0)?.read_val();
-    let test4_passed = if readback == PATTERN_BAR1 {
-        true
-    } else {
-        dev_err!(
-            dev,
-            "MM: Test 4 FAILED - Expected {:#010x}, got {:#010x}\n",
-            PATTERN_BAR1,
-            readback
-        );
-        false
-    };
-    access.release(mm)?;
+        let mut test3_passed = true;
+        let mut total_size = 0usize;
 
-    if test1_passed && test2_passed && test3_passed && test4_passed {
-        dev_info!(dev, "MM: All self-tests PASSED\n");
-        Ok(())
-    } else {
-        dev_err!(dev, "MM: Self-tests FAILED\n");
-        Err(EIO)
-    }
+        for block in blocks.iter() {
+            total_size += IntoSafeCast::<usize>::into_safe_cast(block.size());
+
+            // Map all pages of this block.
+            let page_size: u64 = PAGE_SIZE.into_safe_cast();
+            let num_pages: usize = (block.size() / page_size).into_safe_cast();
+
+            let mut pfns = KVec::new();
+            for j in 0..num_pages {
+                let j_u64: u64 = j.into_safe_cast();
+                pfns.push(
+                    Pfn::from(VramAddress::from_raw(
+                        block.offset() + j_u64.checked_mul(page_size).ok_or(EOVERFLOW)?,
+                    )),
+                    GFP_KERNEL,
+                )?;
+            }
+
+            let mapped = vmm.map_pages(mm, &pfns, None, true)?;
+            let bar1_base_vfn: usize = mapped.vfn_start.raw().into_safe_cast();
+            let bar1_base = bar1_base_vfn.checked_mul(PAGE_SIZE).ok_or(EOVERFLOW)?;
+
+            for j in 0..num_pages {
+                let page_bar1_off = bar1_base + j * PAGE_SIZE;
+                let j_u64: u64 = j.into_safe_cast();
+                let page_phys = block.offset()
+                    + j_u64
+                        .checked_mul(PAGE_SIZE.into_safe_cast())
+                        .ok_or(EOVERFLOW)?;
+
+                bar1.try_write32(PATTERN_BAR1, page_bar1_off)?;
+
+                let pramin_val = mm.with_pramin_locked(|pramin| {
+                    pramin
+                        .window_at::<u32>(VramAddress::from_raw(page_phys))
+                        .map(|window| window.view().read_val())
+                })?;
+
+                if pramin_val != PATTERN_BAR1 {
+                    dev_err!(
+                        dev,
+                        "MM: Test 3 FAILED block offset {:#x} page {} (val={:#x})\n",
+                        block.offset(),
+                        j,
+                        pramin_val
+                    );
+                    test3_passed = false;
+                }
+            }
+
+            vmm.unmap_pages(mm, &mapped)?;
+        }
+
+        // Verify aggregate: all returned block sizes must sum to allocation size.
+        if total_size != SZ_32K {
+            dev_err!(
+                dev,
+                "MM: Test 3 FAILED - total size {} != expected {}\n",
+                total_size,
+                SZ_32K
+            );
+            test3_passed = false;
+        }
+
+        // Release the lock before `BarUser::map()` acquires it again.
+        drop(vmm);
+
+        // Test 4: Exercise `BarUser::map()` end-to-end.
+        let access = bar_user.map(&[test_pfn], true)?;
+
+        // Write pattern via PRAMIN, read via BarUserAccess.
+        mm.with_pramin_locked(|pramin| -> Result {
+            pramin
+                .window_at::<u32>(test_vram)?
+                .view()
+                .write_val(PATTERN_BAR1);
+            Ok(())
+        })?;
+
+        let readback = access.view::<u32>(0)?.read_val();
+        let test4_passed = if readback == PATTERN_BAR1 {
+            true
+        } else {
+            dev_err!(
+                dev,
+                "MM: Test 4 FAILED - Expected {:#010x}, got {:#010x}\n",
+                PATTERN_BAR1,
+                readback
+            );
+            false
+        };
+        access.release()?;
+
+        if test1_passed && test2_passed && test3_passed && test4_passed {
+            dev_info!(dev, "MM: All self-tests PASSED\n");
+            Ok(())
+        } else {
+            dev_err!(dev, "MM: Self-tests FAILED\n");
+            Err(EIO)
+        }
+    })
 }

@@ -45,19 +45,15 @@ use super::{
 };
 
 /// BAR1-backed channel used to communicate with one GSP plugin.
-pub(super) struct PluginRpc<'pool, 'map, 'gpu> {
-    comm: CommBufferRegion<'pool, 'map, 'gpu>,
+pub(super) struct PluginRpc<'pool, 'map> {
+    comm: CommBufferRegion<'pool, 'map>,
     bar0: Bar0<'map>,
     gfid: Gfid,
     message_sequence: u32,
 }
 
-impl<'pool, 'map, 'gpu> PluginRpc<'pool, 'map, 'gpu> {
-    pub(super) fn new(
-        comm: CommBufferRegion<'pool, 'map, 'gpu>,
-        bar0: Bar0<'map>,
-        gfid: Gfid,
-    ) -> Self {
+impl<'pool, 'map> PluginRpc<'pool, 'map> {
+    pub(super) fn new(comm: CommBufferRegion<'pool, 'map>, bar0: Bar0<'map>, gfid: Gfid) -> Self {
         Self {
             comm,
             bar0,
@@ -66,7 +62,7 @@ impl<'pool, 'map, 'gpu> PluginRpc<'pool, 'map, 'gpu> {
         }
     }
 
-    pub(super) fn comm(&self) -> &CommBufferRegion<'pool, 'map, 'gpu> {
+    pub(super) fn comm(&self) -> &CommBufferRegion<'pool, 'map> {
         &self.comm
     }
 

@@ -21,7 +21,6 @@ use crate::{
     mm::{
         bar_user::BarUser,
         vram::VramRegion,
-        GpuMm,
         Pfn,
         VramAddress, //
     },
@@ -72,12 +71,11 @@ impl CeUtils {
     }
 
     /// Scrub the complete guest VRAM and wait for semaphore completion.
-    pub(super) fn scrub_guest_fb<'mm>(
+    pub(super) fn scrub_guest_fb(
         &self,
         dev: &device::Device<device::Bound>,
         cmdq: &Cmdq<'_>,
-        bar_user: &BarUser<'mm>,
-        mm: &'mm GpuMm<'_>,
+        bar_user: &BarUser<'_>,
         fb: &VramRegion<'_>,
     ) -> Result {
         let mut offset = fb.range().start;
@@ -85,7 +83,7 @@ impl CeUtils {
         while offset < end {
             let size = core::cmp::min(SCRUB_REQUEST_SIZE, end - offset);
             let work_id = commands::submit_ceutils_scrub(dev, cmdq, self.gfid, offset, size)?;
-            wait_scrub_complete(bar_user, mm, dev, self.semaphore_address, work_id)?;
+            wait_scrub_complete(bar_user, dev, self.semaphore_address, work_id)?;
             offset = offset.checked_add(size).ok_or(EOVERFLOW)?;
         }
 
@@ -94,17 +92,16 @@ impl CeUtils {
 }
 
 /// Poll the GSP-owned CeUtils semaphore page through a temporary BAR1 map.
-fn wait_scrub_complete<'mm>(
-    bar_user: &BarUser<'mm>,
-    mm: &'mm GpuMm<'_>,
+fn wait_scrub_complete(
+    bar_user: &BarUser<'_>,
     dev: &device::Device<device::Bound>,
     semaphore_address: u64,
     work_id: u32,
 ) -> Result {
     let pfn = Pfn::from(VramAddress::from_raw(semaphore_address));
-    let semaphore_map = bar_user.map(mm, &[pfn], false)?;
+    let semaphore_map = bar_user.map(&[pfn], false)?;
     let semaphore_map = ScopeGuard::new_with_data(semaphore_map, |mapping| {
-        if let Err(error) = mapping.release(mm) {
+        if let Err(error) = mapping.release() {
             dev_err!(
                 dev,
                 "failed to release semaphore BAR1 mapping: {:?}\n",
@@ -154,7 +151,7 @@ fn wait_scrub_complete<'mm>(
         }
     })();
 
-    let cleanup = semaphore_map.dismiss().release(mm);
+    let cleanup = semaphore_map.dismiss().release();
     match result {
         Ok(()) => cleanup,
         Err(error) => {

@@ -22,8 +22,7 @@ use crate::mm::{
         BarMapping,
         BarUser, //
     },
-    vram::VramRegion,
-    GpuMm, //
+    vram::VramRegion, //
 };
 
 use super::fw::{
@@ -89,21 +88,20 @@ pub(super) struct PluginLogRegions<'pool> {
 /// BAR1 mapping of the plugin communication region in its management heap.
 ///
 /// See [`CommBuffer`] for the layout of the region.
-pub(super) struct CommBufferRegion<'pool, 'map, 'gpu> {
-    map: BarMapping<'pool, 'map, 'gpu>,
+pub(super) struct CommBufferRegion<'pool, 'map> {
+    map: BarMapping<'pool, 'map>,
 }
 
-impl<'pool, 'map, 'gpu> CommBufferRegion<'pool, 'map, 'gpu> {
+impl<'pool, 'map> CommBufferRegion<'pool, 'map> {
     /// Map the communication portion of a plugin management heap.
     pub(super) fn new(
-        bar_user: &'map BarUser<'gpu>,
-        mm: &'gpu GpuMm<'gpu>,
+        bar_user: &'map BarUser<'map>,
         management_heap: &VramRegion<'pool>,
     ) -> Result<Self> {
         let region = management_heap.subregion(0..u64::from_safe_cast(size_of::<CommBuffer>()))?;
 
         Ok(Self {
-            map: BarMapping::new(bar_user, mm, region, true)?,
+            map: BarMapping::new(bar_user, region, true)?,
         })
     }
 

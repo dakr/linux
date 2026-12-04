@@ -319,11 +319,11 @@ pub(crate) mod selftest {
     use super::*;
 
     /// Run MM subsystem self-tests during probe.
-    pub(crate) fn run<'gpu>(
+    pub(crate) fn run(
         dev: &device::Device<device::Bound>,
-        mm: &'gpu GpuMm<'_>,
+        mm: &GpuMm<'_>,
         usable_fb_regions: &[Range<u64>],
-        bar_user: &bar_user::BarUser<'gpu>,
+        bar_user: &bar_user::BarUser<'_>,
         bar1_pdb: u64,
         chipset: Chipset,
     ) -> Result {
@@ -347,6 +347,6 @@ pub(crate) mod selftest {
         mm.with_pramin_locked(|pramin| {
             pramin::selftest::run(dev, pramin, VramAddress::from_raw(base))
         })?;
-        bar_user::run_self_test(dev, mm, bar_user, bar1_pdb, chipset)
+        bar_user::run_self_test(dev, bar_user, bar1_pdb, chipset)
     }
 }

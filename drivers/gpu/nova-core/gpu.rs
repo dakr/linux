@@ -414,7 +414,7 @@ where
     _gsp_subtree: GspSubtree<'gsp_resources>,
     /// BAR1 user interface for CPU access to GPU virtual memory.
     #[pin]
-    #[uses('mm: invariant)]
+    #[uses('mm)]
     bar_user: BarUser<'mm>,
     /// GPU memory manager owning memory management resources.
     ///
@@ -628,6 +628,7 @@ impl<'gpu> Gpu<'gpu> {
                 let bar1_size = pdev.resource_len(bar1_idx)?;
 
                 BarUser::new(
+                    mm.get_ref(),
                     pdb_addr,
                     gsp_resources.spec.chipset,
                     bar1_size,
@@ -689,7 +690,7 @@ impl<'gpu> Gpu<'gpu> {
                 dev,
                 this.mm.get_ref(),
                 &info.usable_fb_regions,
-                &this.bar_user,
+                this.bar_user.get_ref(),
                 info.bar1_pde_base,
                 this.spec.chipset,
             ) {

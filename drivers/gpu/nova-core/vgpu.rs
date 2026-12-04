@@ -122,7 +122,7 @@ use self::instance::VgpuInstances;
 
 /// Runtime resources for an enabled vGPU boot.
 ///
-/// The GPU resource borrow is separate from the allocator borrow retained by BAR1 page tables.
+/// The GPU resource borrow is separate from the allocator borrow retained by the VRAM slot pool.
 #[pin_data]
 pub(crate) struct VgpuManager<'gpu, 'mm> {
     #[pin]
@@ -140,7 +140,7 @@ struct VgpuManagerInner<'gpu, 'mm> {
     dev: &'gpu device::Device<device::Bound>,
     bar: Bar0<'gpu>,
     cmdq: &'gpu Cmdq<'gpu>,
-    bar_user: &'gpu BarUser<'mm>,
+    bar_user: &'gpu BarUser<'gpu>,
     mm: &'mm GpuMm<'mm>,
     chid_pool: &'gpu ChannelIdPool,
     /// VMMU segment size in bytes, or zero if GSP-RM omitted it.
@@ -156,7 +156,7 @@ impl<'gpu, 'mm> VgpuManager<'gpu, 'mm> {
         dev: &'gpu device::Device<device::Bound>,
         bar: Bar0<'gpu>,
         cmdq: &'gpu Cmdq<'gpu>,
-        bar_user: &'gpu BarUser<'mm>,
+        bar_user: &'gpu BarUser<'gpu>,
         mm: &'mm GpuMm<'mm>,
         chid_pool: &'gpu ChannelIdPool,
         info: &GspStaticInfo,
